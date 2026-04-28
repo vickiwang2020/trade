@@ -1,0 +1,325 @@
+import argparse
+import math
+import time
+from dataclasses import dataclass
+from typing import List, Dict, Any
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+
+# -----------------------------
+# CONFIG
+# -----------------------------
+DEFAULT_TICKERS = [
+    "AAPL", "MSFT", "NVDA", "AMD", "ASML", "GOOGL", "META", "ADBE", "CRM", "NOW",
+    "PANW", "CRWD", "SNOW", "INTU", "QCOM", "AVGO", "AMAT", "LRCX", "ANET", "SNPS",
+    "CDNS", "TXN", "MU", "SHOP", "UBER"
+]
+
+SCREEN_CONFIG = {
+    "min_market_cap": 10_000_000_000,   # 10bn
+    "min_profit_margin": 0.05,          # 5%
+    "max_debt_to_equity": 2.0,
+    "min_return_on_equity": 0.10,       # 10%
+    "max_trailing_pe": 60.0,
+    "min_6m_return": -0.10,             # allow mild underperformance
+    "require_above_200dma": True,
+    "top_n": 15
+}
+
+FACTOR_WEIGHTS = {
+    "momentum_12m_score": 0.25,
+    "momentum_6m_score": 0.20,
+    "roe_score": 0.20,
+    "profit_margin_score": 0.15,
+    "revenue_growth_score": 0.10,
+    "value_score": 0.10
+}
+
+
+# -----------------------------
+# DATA MODEL
+# -----------------------------
+@dataclass
+class StockRow:
+    ticker: str
+    market_cap: float = np.nan
+    trailing_pe: float = np.nan
+    forward_pe: float = np.nan
+    price_to_book: float = np.nan
+    debt_to_equity: float = np.nan
+    return_on_equity: float = np.nan
+    profit_margin: float = np.nan
+    revenue_growth: float = np.nan
+    current_price: float = np.nan
+    sma_200: float = np.nan
+    return_6m: float = np.nan
+    return_12m: float = np.nan
+
+
+# -----------------------------
+# HELPERS
+# -----------------------------
+def safe_get(d: Dict[str, Any], key: str, default=np.nan):
+    value = d.get(key, default)
+    if value is None:
+        return default
+    return value
+
+
+def pct_return(series: pd.Series) -> float:
+    series = series.dropna()
+    if len(series) < 2:
+        return np.nan
+    return series.iloc[-1] / series.iloc[0] - 1
+
+
+def fetch_price_features(ticker: str, period: str = "1y") -> Dict[str, float]:
+    try:
+        hist = yf.download(
+            tickers=ticker,
+            period=period,
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+            threads=False
+        )
+    except Exception:
+        return {
+            "current_price": np.nan,
+            "sma_200": np.nan,
+            "return_6m": np.nan,
+            "return_12m": np.nan
+        }
+
+    if hist.empty:
+        return {
+            "current_price": np.nan,
+            "sma_200": np.nan,
+            "return_6m": np.nan,
+            "return_12m": np.nan
+        }
+
+    # Handle possible MultiIndex columns from yfinance
+    if isinstance(hist.columns, pd.MultiIndex):
+        if ("Close", ticker) in hist.columns:
+            close = hist[("Close", ticker)]
+        elif "Close" in hist.columns.get_level_values(0):
+            close = hist.xs("Close", axis=1, level=0).iloc[:, 0]
+        else:
+            return {
+                "current_price": np.nan,
+                "sma_200": np.nan,
+                "return_6m": np.nan,
+                "return_12m": np.nan
+            }
+    else:
+        close = hist["Close"]
+
+    close = pd.Series(close).dropna()
+
+    if len(close) < 2:
+        return {
+            "current_price": np.nan,
+            "sma_200": np.nan,
+            "return_6m": np.nan,
+            "return_12m": np.nan
+        }
+
+    current_price = float(close.iloc[-1])
+    sma_200 = float(close.tail(200).mean()) if len(close) >= 50 else np.nan
+
+    ret_6m = float(close.iloc[-1] / close.tail(126).iloc[0] - 1) if len(close) >= 126 else np.nan
+    ret_12m = float(close.iloc[-1] / close.iloc[0] - 1) if len(close) >= 2 else np.nan
+
+    return {
+        "current_price": current_price,
+        "sma_200": sma_200,
+        "return_6m": ret_6m,
+        "return_12m": ret_12m
+    }
+
+
+def fetch_fundamentals(ticker: str) -> Dict[str, float]:
+    """
+    Pull summary fundamentals from yfinance Ticker.info.
+    Fields can be missing depending on ticker/data availability.
+    """
+    try:
+        info = yf.Ticker(ticker).info
+    except Exception:
+        info = {}
+
+    return {
+        "market_cap": safe_get(info, "marketCap"),
+        "trailing_pe": safe_get(info, "trailingPE"),
+        "forward_pe": safe_get(info, "forwardPE"),
+        "price_to_book": safe_get(info, "priceToBook"),
+        "debt_to_equity": safe_get(info, "debtToEquity"),
+        "return_on_equity": safe_get(info, "returnOnEquity"),
+        "profit_margin": safe_get(info, "profitMargins"),
+        "revenue_growth": safe_get(info, "revenueGrowth")
+    }
+
+
+def fetch_stock_row(ticker: str) -> StockRow:
+    fundamentals = fetch_fundamentals(ticker)
+    price_features = fetch_price_features(ticker)
+
+    return StockRow(
+        ticker=ticker,
+        market_cap=fundamentals["market_cap"],
+        trailing_pe=fundamentals["trailing_pe"],
+        forward_pe=fundamentals["forward_pe"],
+        price_to_book=fundamentals["price_to_book"],
+        debt_to_equity=fundamentals["debt_to_equity"],
+        return_on_equity=fundamentals["return_on_equity"],
+        profit_margin=fundamentals["profit_margin"],
+        revenue_growth=fundamentals["revenue_growth"],
+        current_price=price_features["current_price"],
+        sma_200=price_features["sma_200"],
+        return_6m=price_features["return_6m"],
+        return_12m=price_features["return_12m"]
+    )
+
+
+def build_universe(tickers: List[str], sleep_seconds: float = 0.3) -> pd.DataFrame:
+    rows = []
+    for i, ticker in enumerate(tickers, start=1):
+        print(f"[{i}/{len(tickers)}] Fetching {ticker} ...")
+        row = fetch_stock_row(ticker)
+        rows.append(row.__dict__)
+        time.sleep(sleep_seconds)  # mild pacing to reduce request stress
+    return pd.DataFrame(rows)
+
+
+def passes_screen(row: pd.Series, cfg: Dict[str, Any]) -> bool:
+    # Missing values fail only for fields that are required in the screen.
+    checks = [
+        pd.notna(row["market_cap"]) and row["market_cap"] >= cfg["min_market_cap"],
+        pd.notna(row["profit_margin"]) and row["profit_margin"] >= cfg["min_profit_margin"],
+        pd.notna(row["debt_to_equity"]) and row["debt_to_equity"] <= cfg["max_debt_to_equity"],
+        pd.notna(row["return_on_equity"]) and row["return_on_equity"] >= cfg["min_return_on_equity"],
+        pd.notna(row["trailing_pe"]) and row["trailing_pe"] <= cfg["max_trailing_pe"],
+        pd.notna(row["return_6m"]) and row["return_6m"] >= cfg["min_6m_return"]
+    ]
+
+    if cfg["require_above_200dma"]:
+        checks.append(
+            pd.notna(row["current_price"]) and pd.notna(row["sma_200"]) and row["current_price"] > row["sma_200"]
+        )
+
+    return all(checks)
+
+
+def percentile_rank(series: pd.Series, ascending: bool) -> pd.Series:
+    valid = series.copy()
+    if ascending:
+        return valid.rank(pct=True, ascending=True)
+    return valid.rank(pct=True, ascending=False)
+
+
+def score_screened(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+
+    # Higher is better for momentum, roe, margin, growth
+    out["momentum_12m_score"] = percentile_rank(out["return_12m"], ascending=False)
+    out["momentum_6m_score"] = percentile_rank(out["return_6m"], ascending=False)
+    out["roe_score"] = percentile_rank(out["return_on_equity"], ascending=False)
+    out["profit_margin_score"] = percentile_rank(out["profit_margin"], ascending=False)
+    out["revenue_growth_score"] = percentile_rank(out["revenue_growth"], ascending=False)
+
+    # Lower PE is better
+    out["value_score"] = percentile_rank(out["trailing_pe"], ascending=True)
+
+    weighted_sum = 0
+    total_weight = 0
+
+    for col, weight in FACTOR_WEIGHTS.items():
+        weighted_sum += out[col].fillna(0) * weight
+        total_weight += weight
+
+    out["total_score"] = weighted_sum / total_weight
+    out = out.sort_values("total_score", ascending=False).reset_index(drop=True)
+
+    return out
+
+
+def format_output(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+
+    pct_cols = ["return_on_equity", "profit_margin", "revenue_growth", "return_6m", "return_12m"]
+    for col in pct_cols:
+        out[col] = out[col].apply(lambda x: round(x * 100, 2) if pd.notna(x) else x)
+
+    num_cols = ["market_cap", "trailing_pe", "forward_pe", "price_to_book", "debt_to_equity", "current_price", "sma_200", "total_score"]
+    for col in num_cols:
+        out[col] = out[col].apply(lambda x: round(x, 2) if pd.notna(x) else x)
+
+    return out
+
+
+def export_results(raw_df: pd.DataFrame, screened_df: pd.DataFrame, scored_df: pd.DataFrame, prefix: str) -> None:
+    raw_csv = f"{prefix}_raw_universe.csv"
+    screened_csv = f"{prefix}_screened.csv"
+    ranked_csv = f"{prefix}_ranked.csv"
+    xlsx_file = f"{prefix}_output.xlsx"
+
+    raw_df.to_csv(raw_csv, index=False)
+    screened_df.to_csv(screened_csv, index=False)
+    scored_df.to_csv(ranked_csv, index=False)
+
+    with pd.ExcelWriter(xlsx_file, engine="openpyxl") as writer:
+        raw_df.to_excel(writer, sheet_name="RawUniverse", index=False)
+        screened_df.to_excel(writer, sheet_name="Screened", index=False)
+        scored_df.to_excel(writer, sheet_name="Ranked", index=False)
+
+    print("\nSaved files:")
+    print(f" - {raw_csv}")
+    print(f" - {screened_csv}")
+    print(f" - {ranked_csv}")
+    print(f" - {xlsx_file}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Live-data stock screener using yfinance")
+    parser.add_argument("--tickers", nargs="*", default=DEFAULT_TICKERS, help="Space-separated ticker list")
+    parser.add_argument("--top-n", type=int, default=SCREEN_CONFIG["top_n"], help="Number of top ranked names to display")
+    parser.add_argument("--prefix", type=str, default="stock_screener_v2", help="Output file prefix")
+    args = parser.parse_args()
+
+    print("Building live universe...")
+    universe = build_universe(args.tickers)
+
+    print("\nApplying screen...")
+    mask = universe.apply(lambda row: passes_screen(row, SCREEN_CONFIG), axis=1)
+    screened = universe[mask].copy()
+
+    if screened.empty:
+        print("No stocks passed the screen. Relax the criteria and try again.")
+        export_results(universe, screened, screened, args.prefix)
+        return
+
+    print(f"{len(screened)} / {len(universe)} stocks passed the screen.")
+
+    print("\nScoring screened stocks...")
+    ranked = score_screened(screened)
+    ranked_fmt = format_output(ranked)
+
+    export_results(format_output(universe), format_output(screened), ranked_fmt, args.prefix)
+
+    print("\nTop ranked names:")
+    print(
+        ranked_fmt[
+            [
+                "ticker", "market_cap", "trailing_pe", "return_on_equity", "profit_margin",
+                "revenue_growth", "return_6m", "return_12m", "current_price", "sma_200", "total_score"
+            ]
+        ].head(args.top_n).to_string(index=False)
+    )
+
+
+if __name__ == "__main__":
+    main()
